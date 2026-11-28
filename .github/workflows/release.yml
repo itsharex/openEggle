@@ -86,13 +86,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          NOTES_FILE="/tmp/release-notes-${VER}.md"
+          python3 - "$VER" "$NOTES_FILE" <<'PY'
+          import re, sys
+          ver, out = sys.argv[1], sys.argv[2]
+          try:
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+          except OSError:
+              sys.exit(0)
+          pat = re.compile(r"^##\s+\[" + re.escape(ver) + r"\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", re.M | re.S)
+          m = pat.search(text)
+          if m and m.group(1).strip():
+              open(out, "w", encoding="utf-8").write(m.group(1).strip() + "\n")
+          PY
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             EXTRA=""
             if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
               EXTRA="--prerelease"
             fi
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --target main --draft --title "openEggle $TAG" --generate-notes $EXTRA
+            if [ -s "$NOTES_FILE" ]; then
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --target main --draft --title "openEggle $TAG" --notes-file "$NOTES_FILE" $EXTRA
+            else
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --target main --draft --title "openEggle $TAG" --generate-notes $EXTRA
+            fi
           fi
 
   build:
