@@ -77,12 +77,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          if IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+          ERR_FILE="$(mktemp)"
+          set +e
+          IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>"$ERR_FILE")"
+          RC=$?
+          set -e
+          ERR_MSG="$(cat "$ERR_FILE")"
+          rm -f "$ERR_FILE"
+          if [ "$RC" -eq 0 ]; then
             if [ "$IS_DRAFT" = "false" ]; then
               echo "ERROR: Published non-draft release $TAG already exists on $GITHUB_REPOSITORY; refusing to overwrite." >&2
               exit 1
             fi
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "ERROR: Unexpected isDraft state (${IS_DRAFT:-<empty>}) for release $TAG." >&2
+              exit 1
+            fi
             echo "Found existing draft release $TAG; single-writer publish job will update it."
+          else
+            LOWER_ERR="$(printf '%s' "$ERR_MSG" | tr '[:upper:]' '[:lower:]')"
+            case "$LOWER_ERR" in
+              *"authentication"*|*"bad credentials"*|*"unauthorized"*|*"forbidden"*|*"rate limit"*|*"could not resolve"*|*"connection"*|*"timed out"*|*"timeout"*|*"http 401"*|*"http 403"*|*"http 5"*)
+                echo "ERROR: Failed to query release $TAG status (exit $RC): $ERR_MSG" >&2
+                exit 1
+                ;;
+              *"release not found"*|*"http 404"*)
+                echo "Release $TAG does not exist yet on $GITHUB_REPOSITORY."
+                ;;
+              *)
+                echo "ERROR: Non-404 error querying release $TAG status (exit $RC): $ERR_MSG" >&2
+                exit 1
+                ;;
+            esac
           fi
 
       - name: Checkout public shell repository and pin public SHA
@@ -251,11 +277,245 @@ jobs:
           TARGET_PLATFORM: ${{ matrix.platform }}
         run: go tool mygo build -platform "$TARGET_PLATFORM"
 
+      - name: Stage exact public release artifacts (separate build intermediates & runtime libs)
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          cat <<'STAGEEOF' > /tmp/stage_release_artifacts.go
+          package main
+
+          import (
+            "archive/tar"
+            "compress/gzip"
+            "encoding/json"
+            "fmt"
+            "io"
+            "os"
+            "path/filepath"
+            "regexp"
+            "strings"
+          )
+
+          type mygoConfig struct {
+            Slug    string `json:"slug"`
+            Version string `json:"version"`
+          }
+
+          type updateManifest struct {
+            Version string `json:"version"`
+            Deltas  []struct {
+              From string `json:"from"`
+            } `json:"deltas"`
+          }
+
+          func fail(format string, args ...any) {
+            fmt.Fprintf(os.Stderr, "ERROR: "+format+"\n", args...)
+            os.Exit(1)
+          }
+
+          func debVersion(ver string) string { return strings.ReplaceAll(ver, "-", "~") }
+          func rpmVersion(ver string) string { return strings.ReplaceAll(ver, "-", "~") }
+
+          func readTarTopLevelEntries(tarGzPath string) map[string]bool {
+            f, err := os.Open(tarGzPath)
+            if err != nil {
+              fail("open archive %s: %v", tarGzPath, err)
+            }
+            defer f.Close()
+            gz, err := gzip.NewReader(f)
+            if err != nil {
+              fail("gzip open %s: %v", tarGzPath, err)
+            }
+            defer gz.Close()
+            tr := tar.NewReader(gz)
+            out := map[string]bool{}
+            for {
+              hdr, err := tr.Next()
+              if err == io.EOF {
+                break
+              }
+              if err != nil {
+                fail("read tar %s: %v", tarGzPath, err)
+              }
+              clean := strings.TrimPrefix(filepath.ToSlash(hdr.Name), "./")
+              if clean == "" {
+                continue
+              }
+              top := strings.SplitN(clean, "/", 2)[0]
+              if top != "" {
+                out[top] = true
+              }
+            }
+            return out
+          }
+
+          func copyFile(src, dst string) {
+            if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+              fail("mkdir %s: %v", filepath.Dir(dst), err)
+            }
+            in, err := os.Open(src)
+            if err != nil {
+              fail("open %s: %v", src, err)
+            }
+            defer in.Close()
+            out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+            if err != nil {
+              fail("create %s: %v", dst, err)
+            }
+            if _, err := io.Copy(out, in); err != nil {
+              _ = out.Close()
+              fail("copy %s -> %s: %v", src, dst, err)
+            }
+            if err := out.Close(); err != nil {
+              fail("close %s: %v", dst, err)
+            }
+          }
+
+          func main() {
+            ver := strings.TrimSpace(os.Getenv("VER"))
+            rawPlatforms := strings.TrimSpace(os.Getenv("TARGET_PLATFORM"))
+            if ver == "" || rawPlatforms == "" {
+              fail("missing VER or TARGET_PLATFORM")
+            }
+            cfgRaw, err := os.ReadFile("mygo.json")
+            if err != nil {
+              fail("read mygo.json: %v", err)
+            }
+            var cfg mygoConfig
+            if err := json.Unmarshal(cfgRaw, &cfg); err != nil {
+              fail("parse mygo.json: %v", err)
+            }
+            if cfg.Version != ver {
+              fail("mygo.json version=%q != VER=%q", cfg.Version, ver)
+            }
+            slug := cfg.Slug
+            if slug == "" {
+              fail("mygo.json slug is empty")
+            }
+
+            _ = os.RemoveAll("release-stage")
+            if err := os.MkdirAll("release-stage", 0o755); err != nil {
+              fail("mkdir release-stage: %v", err)
+            }
+
+            type stageSpec struct {
+              tarName       string
+              publicFiles   []string
+              manifest      string
+              buildInternal map[string]bool
+            }
+            linuxIconRe := regexp.MustCompile(`^` + regexp.QuoteMeta(slug) + `-\d+x\d+\.png$`)
+            specFor := func(target string) stageSpec {
+              switch target {
+              case "darwin-arm64":
+                tarName := fmt.Sprintf("%s-%s-darwin-arm64.tar.gz", slug, ver)
+                return stageSpec{
+                  tarName:       tarName,
+                  publicFiles:   []string{tarName, fmt.Sprintf("%s-%s-arm64.dmg", slug, ver), "install.sh"},
+                  manifest:      "update-darwin-arm64.json",
+                  buildInternal: map[string]bool{"SHA256SUMS": true, "libSqlitecore.dylib": true},
+                }
+              case "darwin-amd64":
+                tarName := fmt.Sprintf("%s-%s-darwin-amd64.tar.gz", slug, ver)
+                return stageSpec{
+                  tarName:       tarName,
+                  publicFiles:   []string{tarName, fmt.Sprintf("%s-%s-amd64.dmg", slug, ver), "install.sh"},
+                  manifest:      "update-darwin-amd64.json",
+                  buildInternal: map[string]bool{"SHA256SUMS": true, "libSqlitecore.dylib": true},
+                }
+              case "windows-amd64":
+                tarName := fmt.Sprintf("%s-%s-windows-amd64.tar.gz", slug, ver)
+                return stageSpec{
+                  tarName:       tarName,
+                  publicFiles:   []string{tarName, fmt.Sprintf("%s-setup-%s-amd64.exe", slug, ver), "install.ps1"},
+                  manifest:      "update-windows-amd64.json",
+                  buildInternal: map[string]bool{"openEggle.exe": true, "Sqlitecore.dll": true, ".mygo-files": true, "SHA256SUMS": true},
+                }
+              case "linux-amd64":
+                tarName := fmt.Sprintf("%s-%s-linux-amd64.tar.gz", slug, ver)
+                return stageSpec{
+                  tarName:       tarName,
+                  publicFiles:   []string{tarName, fmt.Sprintf("%s_%s_amd64.deb", slug, debVersion(ver)), fmt.Sprintf("%s-%s-1.x86_64.rpm", slug, rpmVersion(ver)), "install.sh"},
+                  manifest:      "update-linux-amd64.json",
+                  buildInternal: map[string]bool{slug: true, slug + ".desktop": true, slug + ".png": true, slug + ".xml": true, "PKGBUILD": true, "libSqlitecore.so": true, ".mygo-files": true, "SHA256SUMS": true},
+                }
+              default:
+                fail("unsupported target platform %q", target)
+                return stageSpec{}
+              }
+            }
+
+            for _, raw := range strings.Split(rawPlatforms, ",") {
+              p := strings.TrimSpace(raw)
+              if p == "" {
+                continue
+              }
+              target := strings.ReplaceAll(p, "/", "-")
+              sp := specFor(target)
+              srcDir := filepath.Join("build", target)
+              dstDir := filepath.Join("release-stage", target)
+
+              manifestSrc := filepath.Join(srcDir, sp.manifest)
+              mRaw, err := os.ReadFile(manifestSrc)
+              if err != nil {
+                fail("missing manifest %s: %v", manifestSrc, err)
+              }
+              var m updateManifest
+              if err := json.Unmarshal(mRaw, &m); err != nil {
+                fail("parse manifest %s: %v", manifestSrc, err)
+              }
+
+              exactPublic := map[string]bool{sp.manifest: true}
+              for _, name := range sp.publicFiles {
+                exactPublic[name] = true
+              }
+              for _, d := range m.Deltas {
+                if strings.TrimSpace(d.From) == "" || d.From == ver {
+                  fail("%s has invalid delta from=%q", sp.manifest, d.From)
+                }
+                exactPublic[fmt.Sprintf("%s-%s-to-%s-%s.delta", slug, d.From, ver, target)] = true
+              }
+
+              // 读取已打包主归档中的顶层包内文件，确保动态库/包内资源清晰隔离且陌生杂文件仍被严拒
+              inTarTopLevel := readTarTopLevelEntries(filepath.Join(srcDir, sp.tarName))
+
+              entries, err := os.ReadDir(srcDir)
+              if err != nil {
+                fail("readdir %s: %v", srcDir, err)
+              }
+              for _, e := range entries {
+                if e.IsDir() {
+                  continue
+                }
+                name := e.Name()
+                if exactPublic[name] || sp.buildInternal[name] || inTarTopLevel[name] {
+                  continue
+                }
+                if target == "linux-amd64" && linuxIconRe.MatchString(name) {
+                  continue
+                }
+                fail("unexpected unknown file %s in build output %s", name, srcDir)
+              }
+
+              for name := range exactPublic {
+                src := filepath.Join(srcDir, name)
+                if _, err := os.Stat(src); err != nil {
+                  fail("missing required public artifact %s: %v", src, err)
+                }
+                copyFile(src, filepath.Join(dstDir, name))
+              }
+              fmt.Printf("Staged %d exact public release files for %s (excluded build intermediates/runtime libs)\n", len(exactPublic), target)
+            }
+          }
+          STAGEEOF
+          go run /tmp/stage_release_artifacts.go
+
       - name: Upload platform artifacts for single-writer publish
         uses: actions/upload-artifact@v4
         with:
           name: release-artifacts-${{ matrix.slug }}
-          path: build/
+          path: release-stage/
           if-no-files-found: error
           retention-days: 7
 
@@ -287,10 +547,12 @@ jobs:
         with:
           path: staging
 
-      - name: Verify complete artifacts, unpacked VCS stamps, Ed25519 signatures, and build unified SHA256SUMS
+      - name: Verify complete artifacts, unpacked VCS/GOOS/GOARCH stamps, feed URLs, Ed25519 signatures, and build unified SHA256SUMS
         env:
+          TAG: ${{ needs.prepare.outputs.tag }}
           VER: ${{ needs.prepare.outputs.version }}
           EXPECTED_SHA: ${{ needs.prepare.outputs.private_sha }}
+          EXPECTED_REPO: ${{ github.repository }}
         run: |
           cat <<'GOEOF' > /tmp/verify_release_bundle.go
           package main
@@ -305,9 +567,11 @@ jobs:
             "encoding/json"
             "fmt"
             "io"
+            "net/url"
             "os"
             "os/exec"
             "path/filepath"
+            "regexp"
             "sort"
             "strings"
           )
@@ -317,6 +581,8 @@ jobs:
             Version string `json:"version"`
             Updates struct {
               PublicKey string `json:"publicKey"`
+              GitHub    string `json:"github"`
+              TagPrefix string `json:"tagPrefix"`
             } `json:"updates"`
           }
 
@@ -331,6 +597,32 @@ jobs:
               Size      int64  `json:"size"`
               Signature string `json:"signature"`
             } `json:"deltas"`
+          }
+
+          var rpmVersionRe = regexp.MustCompile(`[^A-Za-z0-9._+~^]+`)
+
+          func debVersion(v string) string {
+            v = strings.TrimPrefix(v, "v")
+            if i := strings.IndexByte(v, '-'); i >= 0 {
+              v = v[:i] + "~" + strings.ReplaceAll(v[i+1:], "-", ".")
+            }
+            return strings.ReplaceAll(v, "+", "~")
+          }
+
+          func rpmVersion(v string) string {
+            v = strings.TrimPrefix(v, "v")
+            v, build, _ := strings.Cut(v, "+")
+            v, pre, _ := strings.Cut(v, "-")
+            if pre != "" {
+              v += "~" + pre
+            }
+            if build != "" {
+              v += "+" + build
+            }
+            if v = rpmVersionRe.ReplaceAllString(v, "_"); v == "" {
+              return "0"
+            }
+            return v
           }
 
           func fail(format string, args ...any) {
@@ -363,7 +655,26 @@ jobs:
             }
           }
 
-          func verifyTarBinaryVCS(tarPath, target, wantBinSuffix, wantSHA string) {
+          func parseGoVersionBuildSettings(meta string) map[string]string {
+            out := map[string]string{}
+            for _, line := range strings.Split(meta, "\n") {
+              trimmed := strings.TrimSpace(line)
+              if !strings.HasPrefix(trimmed, "build") {
+                continue
+              }
+              fields := strings.Fields(trimmed)
+              if len(fields) < 2 || fields[0] != "build" {
+                continue
+              }
+              kv := strings.Join(fields[1:], " ")
+              if k, v, ok := strings.Cut(kv, "="); ok {
+                out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+              }
+            }
+            return out
+          }
+
+          func verifyTarBinaryMeta(tarPath, target, wantBinSuffix, wantGOOS, wantGOARCH, wantSHA string) {
             f, err := os.Open(tarPath)
             if err != nil {
               fail("open archive %s: %v", tarPath, err)
@@ -410,17 +721,20 @@ jobs:
                   fail("go version -m failed on %s (%s): %v\n%s", target, cleanName, mErr, string(metaBytes))
                 }
                 meta := string(metaBytes)
-                if strings.Contains(meta, "vcs.modified=true") {
-                  fail("%s binary %s has vcs.modified=true", target, cleanName)
+                settings := parseGoVersionBuildSettings(meta)
+                if settings["GOOS"] != wantGOOS || settings["GOARCH"] != wantGOARCH {
+                  fail("%s binary %s platform slot mismatch: got GOOS=%q GOARCH=%q want GOOS=%q GOARCH=%q\n%s",
+                    target, cleanName, settings["GOOS"], settings["GOARCH"], wantGOOS, wantGOARCH, meta)
                 }
-                if !strings.Contains(meta, "vcs.modified=false") {
-                  fail("%s binary %s is missing vcs.modified=false\n%s", target, cleanName, meta)
+                if settings["vcs.modified"] != "false" {
+                  fail("%s binary %s vcs.modified=%q (must be false)\n%s", target, cleanName, settings["vcs.modified"], meta)
                 }
-                if !strings.Contains(meta, "vcs.revision="+wantSHA) {
-                  fail("%s binary %s vcs.revision does not match %s\n%s", target, cleanName, wantSHA, meta)
+                if settings["vcs.revision"] != wantSHA {
+                  fail("%s binary %s vcs.revision=%q want %q\n%s", target, cleanName, settings["vcs.revision"], wantSHA, meta)
                 }
                 found = true
-                fmt.Printf("Verified unpacked binary %s (%s): vcs.revision=%s vcs.modified=false\n", target, cleanName, wantSHA)
+                fmt.Printf("Verified unpacked binary %s (%s): GOOS=%s GOARCH=%s vcs.revision=%s vcs.modified=false\n",
+                  target, cleanName, wantGOOS, wantGOARCH, wantSHA)
                 break
               }
             }
@@ -451,7 +765,7 @@ jobs:
             }
           }
 
-          func isUploadableAsset(name string) bool {
+          func isReleaseCandidateFile(name string) bool {
             switch {
             case name == "install.sh", name == "install.ps1":
               return true
@@ -460,6 +774,7 @@ jobs:
               strings.HasSuffix(name, ".deb"),
               strings.HasSuffix(name, ".rpm"),
               strings.HasSuffix(name, ".tar.gz"),
+              strings.HasSuffix(name, ".zip"),
               strings.HasSuffix(name, ".delta"):
               return true
             default:
@@ -468,8 +783,14 @@ jobs:
           }
 
           func main() {
-            ver := os.Getenv("VER")
-            wantSHA := os.Getenv("EXPECTED_SHA")
+            ver := strings.TrimSpace(os.Getenv("VER"))
+            tag := strings.TrimSpace(os.Getenv("TAG"))
+            if tag == "" && ver != "" {
+              tag = "v" + ver
+            }
+            wantSHA := strings.TrimSpace(os.Getenv("EXPECTED_SHA"))
+            expectedRepo := strings.TrimSpace(os.Getenv("EXPECTED_REPO"))
+
             rawCfg, err := os.ReadFile("private-src/mygo.json")
             if err != nil {
               fail("read private-src/mygo.json: %v", err)
@@ -481,6 +802,22 @@ jobs:
             if cfg.Version != ver {
               fail("mygo.json version %q != %q", cfg.Version, ver)
             }
+            if expectedRepo != "" && cfg.Updates.GitHub != expectedRepo {
+              fail("mygo.json updates.github=%q != expected repo %q", cfg.Updates.GitHub, expectedRepo)
+            }
+            if cfg.Updates.GitHub == "" {
+              fail("mygo.json updates.github is empty")
+            }
+            tagPrefix := cfg.Updates.TagPrefix
+            if tagPrefix == "" {
+              tagPrefix = "v"
+            }
+            wantTag := tagPrefix + ver
+            if tag != wantTag {
+              fail("release tag %q != derived %q", tag, wantTag)
+            }
+            wantDownloadPrefix := "https://github.com/" + cfg.Updates.GitHub + "/releases/download/" + url.PathEscape(tag) + "/"
+
             pubRaw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(cfg.Updates.PublicKey))
             if err != nil || len(pubRaw) != ed25519.PublicKeySize {
               fail("invalid updates.publicKey in mygo.json")
@@ -490,16 +827,22 @@ jobs:
             type targetSpec struct {
               artifactDir string
               target      string
+              wantGOOS    string
+              wantGOARCH  string
               tarName     string
               manifest    string
-              binSuffix   string
-              required    []string
+              binSuffix  string
+              required   []string
             }
             slug := cfg.Slug
+            debFile := fmt.Sprintf("%s_%s_amd64.deb", slug, debVersion(ver))
+            rpmFile := fmt.Sprintf("%s-%s-1.x86_64.rpm", slug, rpmVersion(ver))
             specs := []targetSpec{
               {
                 artifactDir: "staging/release-artifacts-macos/darwin-arm64",
                 target:      "darwin-arm64",
+                wantGOOS:    "darwin",
+                wantGOARCH:  "arm64",
                 tarName:     fmt.Sprintf("%s-%s-darwin-arm64.tar.gz", slug, ver),
                 manifest:    "update-darwin-arm64.json",
                 binSuffix:   "openEggle.app/Contents/MacOS/openEggle",
@@ -508,6 +851,8 @@ jobs:
               {
                 artifactDir: "staging/release-artifacts-macos/darwin-amd64",
                 target:      "darwin-amd64",
+                wantGOOS:    "darwin",
+                wantGOARCH:  "amd64",
                 tarName:     fmt.Sprintf("%s-%s-darwin-amd64.tar.gz", slug, ver),
                 manifest:    "update-darwin-amd64.json",
                 binSuffix:   "openEggle.app/Contents/MacOS/openEggle",
@@ -516,6 +861,8 @@ jobs:
               {
                 artifactDir: "staging/release-artifacts-windows/windows-amd64",
                 target:      "windows-amd64",
+                wantGOOS:    "windows",
+                wantGOARCH:  "amd64",
                 tarName:     fmt.Sprintf("%s-%s-windows-amd64.tar.gz", slug, ver),
                 manifest:    "update-windows-amd64.json",
                 binSuffix:   "openEggle.exe",
@@ -524,10 +871,12 @@ jobs:
               {
                 artifactDir: "staging/release-artifacts-linux/linux-amd64",
                 target:      "linux-amd64",
+                wantGOOS:    "linux",
+                wantGOARCH:  "amd64",
                 tarName:     fmt.Sprintf("%s-%s-linux-amd64.tar.gz", slug, ver),
                 manifest:    "update-linux-amd64.json",
                 binSuffix:   slug,
-                required:    []string{"install.sh"},
+                required:    []string{debFile, rpmFile, "install.sh"},
               },
             }
 
@@ -541,7 +890,10 @@ jobs:
               fail("mkdir %s: %v", manifestsOut, err)
             }
 
+            expectedGlobalFiles := map[string]bool{}
+            expectedManifests := map[string]bool{}
             copiedFiles := map[string]string{}
+
             for _, sp := range specs {
               tarPath := filepath.Join(sp.artifactDir, sp.tarName)
               manifestPath := filepath.Join(sp.artifactDir, sp.manifest)
@@ -551,16 +903,22 @@ jobs:
               if _, err := os.Stat(manifestPath); err != nil {
                 fail("missing manifest %s: %v", manifestPath, err)
               }
+
+              allowedPlatformUpload := map[string]bool{sp.tarName: true}
+              expectedGlobalFiles[sp.tarName] = true
+              expectedManifests[sp.manifest] = true
               for _, req := range sp.required {
                 if _, err := os.Stat(filepath.Join(sp.artifactDir, req)); err != nil {
                   fail("missing required artifact %s/%s: %v", sp.artifactDir, req, err)
                 }
+                allowedPlatformUpload[req] = true
+                expectedGlobalFiles[req] = true
               }
 
-              // 1. 真实解出最终待发归档中的主程序验证 vcs.revision 与 vcs.modified=false
-              verifyTarBinaryVCS(tarPath, sp.target, sp.binSuffix, wantSHA)
+              // 1. 解包验证主程序 GOOS/GOARCH 槽位与 vcs.revision / vcs.modified=false
+              verifyTarBinaryMeta(tarPath, sp.target, sp.binSuffix, sp.wantGOOS, sp.wantGOARCH, wantSHA)
 
-              // 2. 验证 Ed25519 签名（主归档 + 全部 delta）
+              // 2. 验证 update-*.json 版本、下载 URL 绑定与 Ed25519 签名（主归档 + 全部 delta）
               mRaw, err := os.ReadFile(manifestPath)
               if err != nil {
                 fail("read manifest %s: %v", manifestPath, err)
@@ -572,28 +930,60 @@ jobs:
               if m.Version != ver {
                 fail("%s version=%q want=%q", sp.manifest, m.Version, ver)
               }
+              wantArchiveURL := wantDownloadPrefix + url.PathEscape(sp.tarName)
+              if m.URL != wantArchiveURL {
+                fail("%s url=%q want=%q", sp.manifest, m.URL, wantArchiveURL)
+              }
               verifyEd25519(pub, tarPath, m.Size, m.Signature)
-              fmt.Printf("Verified Ed25519 signature for %s\n", sp.tarName)
+              fmt.Printf("Verified Ed25519 signature & feed URL for %s\n", sp.tarName)
+
+              seenDeltas := map[string]bool{}
               for _, d := range m.Deltas {
-                deltaName := filepath.Base(d.URL)
-                deltaPath := filepath.Join(sp.artifactDir, deltaName)
+                if strings.TrimSpace(d.From) == "" || d.From == ver {
+                  fail("%s has invalid delta from=%q", sp.manifest, d.From)
+                }
+                wantDeltaName := fmt.Sprintf("%s-%s-to-%s-%s.delta", slug, d.From, ver, sp.target)
+                wantDeltaURL := wantDownloadPrefix + url.PathEscape(wantDeltaName)
+                if d.URL != wantDeltaURL {
+                  fail("%s delta url=%q want=%q", sp.manifest, d.URL, wantDeltaURL)
+                }
+                if seenDeltas[wantDeltaName] {
+                  fail("%s duplicate delta %s", sp.manifest, wantDeltaName)
+                }
+                seenDeltas[wantDeltaName] = true
+                deltaPath := filepath.Join(sp.artifactDir, wantDeltaName)
+                if _, err := os.Stat(deltaPath); err != nil {
+                  fail("missing signed delta %s: %v", deltaPath, err)
+                }
                 verifyEd25519(pub, deltaPath, d.Size, d.Signature)
-                fmt.Printf("Verified Ed25519 signature for delta %s\n", deltaName)
+                allowedPlatformUpload[wantDeltaName] = true
+                expectedGlobalFiles[wantDeltaName] = true
+                fmt.Printf("Verified Ed25519 signature & feed URL for delta %s\n", wantDeltaName)
               }
 
               copyFile(manifestPath, filepath.Join(manifestsOut, sp.manifest))
 
+              // 3. 精确核对已暂存的公开附件目录：只接受精确公开附件与对应 manifest，拒绝任何多余杂文件或包内动态库泄露
               entries, err := os.ReadDir(sp.artifactDir)
               if err != nil {
                 fail("readdir %s: %v", sp.artifactDir, err)
               }
               for _, e := range entries {
                 if e.IsDir() {
-                  continue
+                  fail("unexpected directory %s in staged public artifacts %s", e.Name(), sp.artifactDir)
                 }
                 name := e.Name()
-                if !isUploadableAsset(name) {
+                if name == sp.manifest {
                   continue
+                }
+                if strings.HasPrefix(name, "update-") && strings.HasSuffix(name, ".json") {
+                  fail("unexpected extra manifest %s in %s", name, sp.artifactDir)
+                }
+                if !allowedPlatformUpload[name] {
+                  if isReleaseCandidateFile(name) {
+                    fail("unexpected extra release artifact %s in %s", name, sp.artifactDir)
+                  }
+                  fail("unexpected unknown file %s in %s", name, sp.artifactDir)
                 }
                 src := filepath.Join(sp.artifactDir, name)
                 if prev, dup := copiedFiles[name]; dup {
@@ -610,7 +1000,31 @@ jobs:
               }
             }
 
-            // 3. 单一权威生成并合并唯一 SHA256SUMS
+            // 4. 双向校验最终上传集合与精确推导的必需文件名集合 1:1 完全相等
+            for want := range expectedGlobalFiles {
+              if _, ok := copiedFiles[want]; !ok {
+                fail("final upload bundle missing expected file %s", want)
+              }
+            }
+            for got := range copiedFiles {
+              if !expectedGlobalFiles[got] {
+                fail("final upload bundle contains unexpected file %s", got)
+              }
+            }
+            manifestEntries, err := os.ReadDir(manifestsOut)
+            if err != nil {
+              fail("readdir %s: %v", manifestsOut, err)
+            }
+            if len(manifestEntries) != len(expectedManifests) {
+              fail("manifest count mismatch: got=%d want=%d", len(manifestEntries), len(expectedManifests))
+            }
+            for _, e := range manifestEntries {
+              if !expectedManifests[e.Name()] {
+                fail("unexpected manifest in bundle: %s", e.Name())
+              }
+            }
+
+            // 5. 单一权威生成并合并唯一 SHA256SUMS
             names := make([]string, 0, len(copiedFiles))
             for name := range copiedFiles {
               names = append(names, name)
@@ -624,7 +1038,7 @@ jobs:
             if err := os.WriteFile(filepath.Join(filesOut, "SHA256SUMS"), []byte(sumBuf.String()), 0o644); err != nil {
               fail("write SHA256SUMS: %v", err)
             }
-            fmt.Printf("Generated unified SHA256SUMS covering %d release files.\n", len(names))
+            fmt.Printf("Generated unified SHA256SUMS covering exact %d release files and %d manifests.\n", len(names), len(expectedManifests))
           }
           GOEOF
           go run /tmp/verify_release_bundle.go
@@ -642,19 +1056,39 @@ jobs:
             exit 1
           fi
 
-          if IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+          ERR_FILE="$(mktemp)"
+          set +e
+          IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>"$ERR_FILE")"
+          RC=$?
+          set -e
+          ERR_MSG="$(cat "$ERR_FILE")"
+          rm -f "$ERR_FILE"
+          if [ "$RC" -eq 0 ]; then
             if [ "$IS_DRAFT" != "true" ]; then
               echo "ERROR: Release $TAG is already published (isDraft=$IS_DRAFT); refusing to overwrite." >&2
               exit 1
             fi
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "openEggle $TAG" --notes-file "$NOTES_FILE"
           else
-            EXTRA=""
-            if [ "$PRERELEASE" = "true" ]; then
-              EXTRA="--prerelease"
-            fi
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --target "$PUBLIC_SHA" --draft --title "openEggle $TAG" --notes-file "$NOTES_FILE" $EXTRA
+            LOWER_ERR="$(printf '%s' "$ERR_MSG" | tr '[:upper:]' '[:lower:]')"
+            case "$LOWER_ERR" in
+              *"authentication"*|*"bad credentials"*|*"unauthorized"*|*"forbidden"*|*"rate limit"*|*"could not resolve"*|*"connection"*|*"timed out"*|*"timeout"*|*"http 401"*|*"http 403"*|*"http 5"*)
+                echo "ERROR: Failed to query release $TAG before publish (exit $RC): $ERR_MSG" >&2
+                exit 1
+                ;;
+              *"release not found"*|*"http 404"*)
+                EXTRA=""
+                if [ "$PRERELEASE" = "true" ]; then
+                  EXTRA="--prerelease"
+                fi
+                gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                  --target "$PUBLIC_SHA" --draft --title "openEggle $TAG" --notes-file "$NOTES_FILE" $EXTRA
+                ;;
+              *)
+                echo "ERROR: Non-404 error querying release $TAG before publish (exit $RC): $ERR_MSG" >&2
+                exit 1
+                ;;
+            esac
           fi
 
           # 有序上传：先上传所有安装包/归档/delta/安装脚本/唯一 SHA256SUMS，最后上传 update-*.json 清单

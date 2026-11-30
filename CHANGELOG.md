@@ -5,6 +5,44 @@ All notable changes to **openEggle** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-30
+
+<!-- lang:zh -->
+### 视觉精修与专业预览
+- **全盘界面减法与一致性精修**：梳理主画廊、侧栏、属性检查器、空间治理与设置抽屉的排版密度和层级关系，清理多余装饰、重复文案与弱语义边框，窄窗口下顶栏面包屑可自动收缩以避免挤压操作区。
+- **混合画廊与透明/长图展示优化**：优化图片、文档、代码与音视频混排时的卡片比例与留白，为带透明通道的图片补充细密棋盘格底衬，并改进超长图在画廊中的截断预览与比例呈现。
+- **看图器体验升级**：大图看图器支持透明棋盘格底衬、1:1 原始像素切换与触控板双指平滑平移，底部缩略图胶片条在切换图片时自动居中定位当前项。
+- **代码高亮缓存与视频快捷键**：为源码卡片及预览内置语法高亮结果缓存以降低滚动重绘开销；视频播放器补齐常用播放控制与复制快捷键。
+
+### 万级资产性能与检索升级
+- **万级资产毫秒级首屏加载**：重构大库列表查询与异步缩略图/文本片段加载路径，万级资产库冷启与切栏首屏响应缩至毫秒级，滚动过程流畅不卡顿。
+- **FTS5 Trigram 全列无损搜索**：升级全文检索索引至 FTS5 Trigram，覆盖标题、正文、文件名、标签、来源路径与备注等全字段，中英文短词与任意子串均可稳定命中。
+
+### 采集、导出与可靠性加固
+- **多选批量复制与原子防覆盖导出**：支持多选资产一键批量复制，批量导出采用原子落盘与冲突自动顺延命名，避免并发导出互相覆盖已有文件。
+- **JPEG EXIF 方向自动摆正**：导入、缩略图生成与轻图压缩统一识别并校正 JPEG EXIF 旋转标记，消除手机照片侧倒或倒置问题。
+- **全局静默快采与防自回环**：改进全局快捷键后台静默快采剪贴板的响应与提示，引入 3 秒剪贴板自回环防护窗口，避免应用刚复制出的资产被重复入库。
+- **并发安全与发行链路加固**：修复媒体位图缓存、标签队列与详情保存中的并发读写隐患；升级四平台发行流水线，引入两阶段产物暂存、构建产物隔离与严格验签门禁，确保发布资产干净无杂文件。
+<!-- /lang:zh -->
+
+<!-- lang:en -->
+### Visual Polish & Pro Preview
+- **UI Subtraction & Visual Consistency**: Refined layout density and visual hierarchy across the gallery, sidebar, inspector, storage governance, and settings drawer; removed redundant borders and visual noise, with adaptive breadcrumb contraction on narrow windows.
+- **Mixed Gallery, Transparency & Long-Image Display**: Improved proportions for mixed image, document, code, and media cards; added subtle checkerboard backing for transparent images and cleaner cropping for tall screenshots.
+- **Lightbox Upgrades**: Added transparency checkerboard backdrop, 1:1 native pixel zoom, two-finger trackpad panning, and auto-centering filmstrip thumbnails as you step through images.
+- **Syntax Highlight Caching & Video Shortcuts**: Cached syntax-highlighted code tokens to keep scrolling crisp and added playback/copy keyboard shortcuts in the video previewer.
+
+### Scale Performance & Search
+- **Millisecond Initial Load for 10k+ Assets**: Reworked list loading and async thumbnail/snippet pipelines so libraries with tens of thousands of assets render initial frames in milliseconds without scroll hitching.
+- **Lossless Full-Column FTS5 Trigram Search**: Upgraded search indexing to FTS5 trigram across titles, content, filenames, tags, source paths, and notes for reliable CJK and substring recall.
+
+### Capture, Export & Reliability
+- **Multi-Select Batch Copy & Atomic Non-Overwriting Export**: Added multi-selection batch copy and atomic batch export with collision-safe naming so concurrent exports never clobber existing files.
+- **Automatic JPEG EXIF Orientation**: Normalized JPEG EXIF orientation during ingest, thumbnailing, and lightweight compression so portrait photos always appear upright.
+- **Silent Global Quick Capture & 3-Second Loopback Guard**: Streamlined background clipboard capture with a 3-second self-loopback guard to prevent assets copied out of openEggle from being re-ingested.
+- **Concurrency Safety & Release Pipeline Hardening**: Hardened bitmap caching, tag queues, and detail saves under concurrent access; upgraded the four-platform release pipeline with two-stage artifact staging, build-intermediate isolation, and strict signature verification.
+<!-- /lang:en -->
+
 ## [0.2.1] - 2026-11-30
 
 <!-- lang:zh -->
