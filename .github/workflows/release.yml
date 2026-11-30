@@ -1,20 +1,30 @@
 name: Release
 
+run-name: "Release ${{ inputs.tag || github.event.client_payload.tag || 'manual' }}${{ inputs.dispatch_id != '' && format(' [{0}]', inputs.dispatch_id) || '' }}"
+
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag in private repository (e.g. v0.2.0)"
+        description: "Release tag in private repository (e.g. v0.2.1)"
         required: true
       ref:
-        description: "Optional private source ref override (defaults to tag)"
+        description: "Optional private source ref override (must resolve to the exact same commit SHA as tag)"
+        required: false
+        default: ""
+      dispatch_id:
+        description: "Optional unique dispatch correlation ID"
         required: false
         default: ""
   repository_dispatch:
     types: [run-release]
 
+concurrency:
+  group: release-public-${{ inputs.tag || github.event.client_payload.tag || 'manual' }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 env:
   CGO_ENABLED: "0"
@@ -22,58 +32,148 @@ env:
 
 jobs:
   prepare:
-    name: Verify & Draft Release
+    name: Verify & Lock Immutable SHAs
     if: github.repository == 'kittors/openEggle'
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
-      src_ref: ${{ steps.meta.outputs.src_ref }}
+      version: ${{ steps.meta.outputs.version }}
+      private_sha: ${{ steps.pin_private.outputs.private_sha }}
+      public_sha: ${{ steps.pin_public.outputs.public_sha }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
-      - name: Resolve release parameters
+      - name: Validate release parameters safely via env
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag || github.event.client_payload.tag || '' }}
+          INPUT_REF: ${{ inputs.ref || github.event.client_payload.ref || '' }}
+          INPUT_DISPATCH_ID: ${{ inputs.dispatch_id || github.event.client_payload.dispatch_id || '' }}
         run: |
-          TAG="${{ inputs.tag || github.event.client_payload.tag }}"
-          SRC_REF="${{ inputs.ref || github.event.client_payload.ref }}"
-          if [ -z "$TAG" ]; then
-            echo "Missing required release tag (e.g. v0.2.0)" >&2
+          if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid or missing release tag (expected vX.Y.Z)." >&2
             exit 1
           fi
-          if [ -z "$SRC_REF" ]; then
-            SRC_REF="$TAG"
+          if [ -n "$INPUT_REF" ]; then
+            if [[ ! "$INPUT_REF" =~ ^[0-9A-Za-z._/-]{1,128}$ ]] || [[ "$INPUT_REF" == -* ]] || [[ "$INPUT_REF" == *".."* ]]; then
+              echo "ERROR: Invalid optional ref parameter." >&2
+              exit 1
+            fi
+          fi
+          if [ -n "$INPUT_DISPATCH_ID" ] && [[ ! "$INPUT_DISPATCH_ID" =~ ^[0-9A-Za-z._-]{1,80}$ ]]; then
+            echo "ERROR: Invalid dispatch_id parameter." >&2
+            exit 1
           fi
           PRE="false"
-          case "$TAG" in
+          case "$INPUT_TAG" in
             *-*) PRE="true" ;;
           esac
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "src_ref=$SRC_REF" >> "$GITHUB_OUTPUT"
+          echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${INPUT_TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "optional_ref=$INPUT_REF" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout private source repository
+      - name: Refuse overwriting existing non-draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$IS_DRAFT" = "false" ]; then
+              echo "ERROR: Published non-draft release $TAG already exists on $GITHUB_REPOSITORY; refusing to overwrite." >&2
+              exit 1
+            fi
+            echo "Found existing draft release $TAG; single-writer publish job will update it."
+          fi
+
+      - name: Checkout public shell repository and pin public SHA
+        uses: actions/checkout@v4
+        with:
+          path: public-shell
+          persist-credentials: false
+
+      - name: Record immutable public shell commit SHA
+        id: pin_public
+        run: |
+          PUB_SHA="$(git -C public-shell rev-parse --verify HEAD^{commit})"
+          if [[ ! "$PUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Invalid public shell SHA: $PUB_SHA" >&2
+            exit 1
+          fi
+          echo "public_sha=$PUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout private source repository and resolve tag to immutable SHA
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRIVATE_REPO }}
-          ref: ${{ steps.meta.outputs.src_ref }}
+          ref: ${{ steps.meta.outputs.tag }}
+          path: private-src
+          fetch-depth: 0
           ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
           persist-credentials: false
+
+      - name: Lock private tag SHA and verify optional ref matches
+        id: pin_private
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          OPTIONAL_REF: ${{ steps.meta.outputs.optional_ref }}
+        run: |
+          TAG_SHA="$(git -C private-src rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          if [[ ! "$TAG_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Failed to resolve immutable 40-char SHA for private tag ${TAG}" >&2
+            exit 1
+          fi
+          if [ -n "$OPTIONAL_REF" ]; then
+            OPT_SHA="$(git -C private-src rev-parse --verify "${OPTIONAL_REF}^{commit}" 2>/dev/null || true)"
+            if [ "$OPT_SHA" != "$TAG_SHA" ]; then
+              echo "ERROR: Optional ref (${OPTIONAL_REF} -> ${OPT_SHA}) does not match private tag ${TAG} (${TAG_SHA})." >&2
+              exit 1
+            fi
+          fi
+          git -C private-src checkout --detach --quiet "$TAG_SHA"
+          echo "private_sha=$TAG_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
-          cache: true
+          go-version-file: private-src/go.mod
+          cache: false
 
-      - name: Validate version against mygo.json
+      - name: Validate version against mygo.json, main.go, and CHANGELOG.md
+        working-directory: private-src
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          APP_VER="$(jq -r .version mygo.json)"
-          if [ "$TAG" != "v$APP_VER" ]; then
-            echo "Tag $TAG does not match mygo.json version v$APP_VER" >&2
+          mkdir -p ../release-notes
+          NOTES_FILE="../release-notes/notes.md"
+          python3 - "$TAG" "$VER" "$NOTES_FILE" <<'PY'
+          import json, re, sys
+
+          tag, ver, out = sys.argv[1], sys.argv[2], sys.argv[3]
+          mygo_ver = str(json.load(open("mygo.json", encoding="utf-8")).get("version", "")).strip()
+          if mygo_ver != ver:
+              sys.exit(f"Tag {tag} does not match mygo.json version v{mygo_ver}")
+
+          main_src = open("cmd/openeggle/main.go", encoding="utf-8").read()
+          m_main = re.search(r'const\s+defaultAppVersion\s*=\s*"([^"]+)"', main_src)
+          if not m_main or m_main.group(1).strip() != ver:
+              got = m_main.group(1).strip() if m_main else "<missing>"
+              sys.exit(f"Tag {tag} does not match cmd/openeggle/main.go defaultAppVersion ({got})")
+
+          changelog = open("CHANGELOG.md", encoding="utf-8").read()
+          pat = re.compile(r"^##\s+\[" + re.escape(ver) + r"\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", re.M | re.S)
+          m_sec = pat.search(changelog)
+          if not m_sec or not m_sec.group(1).strip():
+              sys.exit(f"CHANGELOG.md is missing a non-empty section for [{ver}]")
+          open(out, "w", encoding="utf-8").write(m_sec.group(1).strip() + "\n")
+          PY
+          if [ ! -s "$NOTES_FILE" ]; then
+            echo "ERROR: Extracted release notes for $TAG are empty." >&2
             exit 1
           fi
 
       - name: Run release gate checks
+        working-directory: private-src
         run: |
           ./scripts/check-arch.sh
           go vet ./...
@@ -81,38 +181,13 @@ jobs:
           go run github.com/kittors/satin-mygo/cmd/satin-check .
           go test -p 1 -count=1 ./...
 
-      - name: Create draft GitHub Release on public distribution repo
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          VER="${TAG#v}"
-          NOTES_FILE="/tmp/release-notes-${VER}.md"
-          python3 - "$VER" "$NOTES_FILE" <<'PY'
-          import re, sys
-          ver, out = sys.argv[1], sys.argv[2]
-          try:
-              text = open("CHANGELOG.md", encoding="utf-8").read()
-          except OSError:
-              sys.exit(0)
-          pat = re.compile(r"^##\s+\[" + re.escape(ver) + r"\][^\n]*\n(.*?)(?=^##\s+\[|\Z)", re.M | re.S)
-          m = pat.search(text)
-          if m and m.group(1).strip():
-              open(out, "w", encoding="utf-8").write(m.group(1).strip() + "\n")
-          PY
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            EXTRA=""
-            if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
-              EXTRA="--prerelease"
-            fi
-            if [ -s "$NOTES_FILE" ]; then
-              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-                --target main --draft --title "openEggle $TAG" --notes-file "$NOTES_FILE" $EXTRA
-            else
-              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-                --target main --draft --title "openEggle $TAG" --generate-notes $EXTRA
-            fi
-          fi
+      - name: Upload verified release notes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes/notes.md
+          if-no-files-found: error
+          retention-days: 7
 
   build:
     name: Build ${{ matrix.name }}
@@ -124,20 +199,23 @@ jobs:
       matrix:
         include:
           - name: macOS
+            slug: macos
             os: macos-latest
             platform: "darwin/arm64,darwin/amd64"
           - name: Windows
+            slug: windows
             os: ubuntu-latest
             platform: "windows/amd64"
           - name: Linux
+            slug: linux
             os: ubuntu-latest
             platform: "linux/amd64"
     steps:
-      - name: Checkout private source repository
+      - name: Checkout private source repository (immutable SHA)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRIVATE_REPO }}
-          ref: ${{ needs.prepare.outputs.src_ref }}
+          ref: ${{ needs.prepare.outputs.private_sha }}
           ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
           persist-credentials: false
 
@@ -145,30 +223,451 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - name: Install NSIS for Windows installer
         if: matrix.name == 'Windows' && runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y nsis
 
-      - name: Build, sign updates, and upload release assets
+      - name: Verify clean checkout before packaging
+        env:
+          EXPECTED_SHA: ${{ needs.prepare.outputs.private_sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse --verify HEAD^{commit})"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: Checked out SHA ($ACTUAL_SHA) != expected ($EXPECTED_SHA)" >&2
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "ERROR: Checkout working tree is dirty before build." >&2
+            git status --short >&2
+            exit 1
+          fi
+
+      - name: Build and sign platform artifacts (no direct Release upload)
         env:
           GH_TOKEN: ${{ github.token }}
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
-        run: go tool mygo build -platform "${{ matrix.platform }}" -upload
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: go tool mygo build -platform "$TARGET_PLATFORM"
+
+      - name: Upload platform artifacts for single-writer publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts-${{ matrix.slug }}
+          path: build/
+          if-no-files-found: error
+          retention-days: 7
 
   publish:
-    name: Publish Release
+    name: Verify All Platforms & Publish Release (Single Writer)
     if: github.repository == 'kittors/openEggle'
     needs: [prepare, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Publish draft release
+      - name: Checkout private source repository (immutable SHA, read-only publicKey)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ needs.prepare.outputs.private_sha }}
+          path: private-src
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: private-src/go.mod
+          cache: false
+
+      - name: Download verified release notes and all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: staging
+
+      - name: Verify complete artifacts, unpacked VCS stamps, Ed25519 signatures, and build unified SHA256SUMS
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.private_sha }}
+        run: |
+          cat <<'GOEOF' > /tmp/verify_release_bundle.go
+          package main
+
+          import (
+            "archive/tar"
+            "compress/gzip"
+            "crypto/ed25519"
+            "crypto/sha256"
+            "encoding/base64"
+            "encoding/hex"
+            "encoding/json"
+            "fmt"
+            "io"
+            "os"
+            "os/exec"
+            "path/filepath"
+            "sort"
+            "strings"
+          )
+
+          type mygoConfig struct {
+            Slug    string `json:"slug"`
+            Version string `json:"version"`
+            Updates struct {
+              PublicKey string `json:"publicKey"`
+            } `json:"updates"`
+          }
+
+          type updateManifest struct {
+            Version   string `json:"version"`
+            URL       string `json:"url"`
+            Size      int64  `json:"size"`
+            Signature string `json:"signature"`
+            Deltas    []struct {
+              From      string `json:"from"`
+              URL       string `json:"url"`
+              Size      int64  `json:"size"`
+              Signature string `json:"signature"`
+            } `json:"deltas"`
+          }
+
+          func fail(format string, args ...any) {
+            fmt.Fprintf(os.Stderr, "ERROR: "+format+"\n", args...)
+            os.Exit(1)
+          }
+
+          func sha256File(path string) ([]byte, int64) {
+            f, err := os.Open(path)
+            if err != nil {
+              fail("open %s: %v", path, err)
+            }
+            defer f.Close()
+            h := sha256.New()
+            n, err := io.Copy(h, f)
+            if err != nil {
+              fail("hash %s: %v", path, err)
+            }
+            return h.Sum(nil), n
+          }
+
+          func verifyEd25519(pub ed25519.PublicKey, filePath string, wantSize int64, sigB64 string) {
+            digest, gotSize := sha256File(filePath)
+            if gotSize != wantSize {
+              fail("%s size mismatch: got=%d want=%d", filepath.Base(filePath), gotSize, wantSize)
+            }
+            sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sigB64))
+            if err != nil || !ed25519.Verify(pub, digest, sig) {
+              fail("Ed25519 signature verification failed for %s", filepath.Base(filePath))
+            }
+          }
+
+          func verifyTarBinaryVCS(tarPath, target, wantBinSuffix, wantSHA string) {
+            f, err := os.Open(tarPath)
+            if err != nil {
+              fail("open archive %s: %v", tarPath, err)
+            }
+            defer f.Close()
+            gz, err := gzip.NewReader(f)
+            if err != nil {
+              fail("gzip reader %s: %v", tarPath, err)
+            }
+            defer gz.Close()
+            tr := tar.NewReader(gz)
+            tmpDir, err := os.MkdirTemp("", "verify-bin-*")
+            if err != nil {
+              fail("mkdirtemp: %v", err)
+            }
+            defer os.RemoveAll(tmpDir)
+
+            found := false
+            for {
+              hdr, err := tr.Next()
+              if err == io.EOF {
+                break
+              }
+              if err != nil {
+                fail("read tar %s: %v", tarPath, err)
+              }
+              if hdr.Typeflag != tar.TypeReg {
+                continue
+              }
+              cleanName := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(hdr.Name)), "./")
+              if cleanName == wantBinSuffix || strings.HasSuffix(cleanName, "/"+wantBinSuffix) {
+                binPath := filepath.Join(tmpDir, filepath.Base(cleanName))
+                out, cErr := os.Create(binPath)
+                if cErr != nil {
+                  fail("create extracted bin: %v", cErr)
+                }
+                if _, cpErr := io.Copy(out, tr); cpErr != nil {
+                  out.Close()
+                  fail("extract %s from %s: %v", cleanName, tarPath, cpErr)
+                }
+                out.Close()
+                metaBytes, mErr := exec.Command("go", "version", "-m", binPath).CombinedOutput()
+                if mErr != nil {
+                  fail("go version -m failed on %s (%s): %v\n%s", target, cleanName, mErr, string(metaBytes))
+                }
+                meta := string(metaBytes)
+                if strings.Contains(meta, "vcs.modified=true") {
+                  fail("%s binary %s has vcs.modified=true", target, cleanName)
+                }
+                if !strings.Contains(meta, "vcs.modified=false") {
+                  fail("%s binary %s is missing vcs.modified=false\n%s", target, cleanName, meta)
+                }
+                if !strings.Contains(meta, "vcs.revision="+wantSHA) {
+                  fail("%s binary %s vcs.revision does not match %s\n%s", target, cleanName, wantSHA, meta)
+                }
+                found = true
+                fmt.Printf("Verified unpacked binary %s (%s): vcs.revision=%s vcs.modified=false\n", target, cleanName, wantSHA)
+                break
+              }
+            }
+            if !found {
+              fail("main binary matching %q not found inside %s", wantBinSuffix, tarPath)
+            }
+          }
+
+          func copyFile(src, dst string) {
+            in, err := os.Open(src)
+            if err != nil {
+              fail("open %s: %v", src, err)
+            }
+            defer in.Close()
+            if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+              fail("mkdir %s: %v", dst, err)
+            }
+            out, err := os.Create(dst)
+            if err != nil {
+              fail("create %s: %v", dst, err)
+            }
+            if _, err := io.Copy(out, in); err != nil {
+              out.Close()
+              fail("copy %s -> %s: %v", src, dst, err)
+            }
+            if err := out.Close(); err != nil {
+              fail("close %s: %v", dst, err)
+            }
+          }
+
+          func isUploadableAsset(name string) bool {
+            switch {
+            case name == "install.sh", name == "install.ps1":
+              return true
+            case strings.HasSuffix(name, ".dmg"),
+              strings.HasSuffix(name, ".exe") && strings.Contains(name, "-setup-"),
+              strings.HasSuffix(name, ".deb"),
+              strings.HasSuffix(name, ".rpm"),
+              strings.HasSuffix(name, ".tar.gz"),
+              strings.HasSuffix(name, ".delta"):
+              return true
+            default:
+              return false
+            }
+          }
+
+          func main() {
+            ver := os.Getenv("VER")
+            wantSHA := os.Getenv("EXPECTED_SHA")
+            rawCfg, err := os.ReadFile("private-src/mygo.json")
+            if err != nil {
+              fail("read private-src/mygo.json: %v", err)
+            }
+            var cfg mygoConfig
+            if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+              fail("parse mygo.json: %v", err)
+            }
+            if cfg.Version != ver {
+              fail("mygo.json version %q != %q", cfg.Version, ver)
+            }
+            pubRaw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(cfg.Updates.PublicKey))
+            if err != nil || len(pubRaw) != ed25519.PublicKeySize {
+              fail("invalid updates.publicKey in mygo.json")
+            }
+            pub := ed25519.PublicKey(pubRaw)
+
+            type targetSpec struct {
+              artifactDir string
+              target      string
+              tarName     string
+              manifest    string
+              binSuffix   string
+              required    []string
+            }
+            slug := cfg.Slug
+            specs := []targetSpec{
+              {
+                artifactDir: "staging/release-artifacts-macos/darwin-arm64",
+                target:      "darwin-arm64",
+                tarName:     fmt.Sprintf("%s-%s-darwin-arm64.tar.gz", slug, ver),
+                manifest:    "update-darwin-arm64.json",
+                binSuffix:   "openEggle.app/Contents/MacOS/openEggle",
+                required:    []string{fmt.Sprintf("%s-%s-arm64.dmg", slug, ver), "install.sh"},
+              },
+              {
+                artifactDir: "staging/release-artifacts-macos/darwin-amd64",
+                target:      "darwin-amd64",
+                tarName:     fmt.Sprintf("%s-%s-darwin-amd64.tar.gz", slug, ver),
+                manifest:    "update-darwin-amd64.json",
+                binSuffix:   "openEggle.app/Contents/MacOS/openEggle",
+                required:    []string{fmt.Sprintf("%s-%s-amd64.dmg", slug, ver), "install.sh"},
+              },
+              {
+                artifactDir: "staging/release-artifacts-windows/windows-amd64",
+                target:      "windows-amd64",
+                tarName:     fmt.Sprintf("%s-%s-windows-amd64.tar.gz", slug, ver),
+                manifest:    "update-windows-amd64.json",
+                binSuffix:   "openEggle.exe",
+                required:    []string{fmt.Sprintf("%s-setup-%s-amd64.exe", slug, ver), "install.ps1"},
+              },
+              {
+                artifactDir: "staging/release-artifacts-linux/linux-amd64",
+                target:      "linux-amd64",
+                tarName:     fmt.Sprintf("%s-%s-linux-amd64.tar.gz", slug, ver),
+                manifest:    "update-linux-amd64.json",
+                binSuffix:   slug,
+                required:    []string{"install.sh"},
+              },
+            }
+
+            filesOut := "upload-bundle/files"
+            manifestsOut := "upload-bundle/manifests"
+            _ = os.RemoveAll("upload-bundle")
+            if err := os.MkdirAll(filesOut, 0o755); err != nil {
+              fail("mkdir %s: %v", filesOut, err)
+            }
+            if err := os.MkdirAll(manifestsOut, 0o755); err != nil {
+              fail("mkdir %s: %v", manifestsOut, err)
+            }
+
+            copiedFiles := map[string]string{}
+            for _, sp := range specs {
+              tarPath := filepath.Join(sp.artifactDir, sp.tarName)
+              manifestPath := filepath.Join(sp.artifactDir, sp.manifest)
+              if _, err := os.Stat(tarPath); err != nil {
+                fail("missing archive %s: %v", tarPath, err)
+              }
+              if _, err := os.Stat(manifestPath); err != nil {
+                fail("missing manifest %s: %v", manifestPath, err)
+              }
+              for _, req := range sp.required {
+                if _, err := os.Stat(filepath.Join(sp.artifactDir, req)); err != nil {
+                  fail("missing required artifact %s/%s: %v", sp.artifactDir, req, err)
+                }
+              }
+
+              // 1. 真实解出最终待发归档中的主程序验证 vcs.revision 与 vcs.modified=false
+              verifyTarBinaryVCS(tarPath, sp.target, sp.binSuffix, wantSHA)
+
+              // 2. 验证 Ed25519 签名（主归档 + 全部 delta）
+              mRaw, err := os.ReadFile(manifestPath)
+              if err != nil {
+                fail("read manifest %s: %v", manifestPath, err)
+              }
+              var m updateManifest
+              if err := json.Unmarshal(mRaw, &m); err != nil {
+                fail("parse manifest %s: %v", manifestPath, err)
+              }
+              if m.Version != ver {
+                fail("%s version=%q want=%q", sp.manifest, m.Version, ver)
+              }
+              verifyEd25519(pub, tarPath, m.Size, m.Signature)
+              fmt.Printf("Verified Ed25519 signature for %s\n", sp.tarName)
+              for _, d := range m.Deltas {
+                deltaName := filepath.Base(d.URL)
+                deltaPath := filepath.Join(sp.artifactDir, deltaName)
+                verifyEd25519(pub, deltaPath, d.Size, d.Signature)
+                fmt.Printf("Verified Ed25519 signature for delta %s\n", deltaName)
+              }
+
+              copyFile(manifestPath, filepath.Join(manifestsOut, sp.manifest))
+
+              entries, err := os.ReadDir(sp.artifactDir)
+              if err != nil {
+                fail("readdir %s: %v", sp.artifactDir, err)
+              }
+              for _, e := range entries {
+                if e.IsDir() {
+                  continue
+                }
+                name := e.Name()
+                if !isUploadableAsset(name) {
+                  continue
+                }
+                src := filepath.Join(sp.artifactDir, name)
+                if prev, dup := copiedFiles[name]; dup {
+                  d1, _ := sha256File(prev)
+                  d2, _ := sha256File(src)
+                  if hex.EncodeToString(d1) != hex.EncodeToString(d2) {
+                    fail("conflicting duplicate artifact %s between platforms", name)
+                  }
+                  continue
+                }
+                dst := filepath.Join(filesOut, name)
+                copyFile(src, dst)
+                copiedFiles[name] = dst
+              }
+            }
+
+            // 3. 单一权威生成并合并唯一 SHA256SUMS
+            names := make([]string, 0, len(copiedFiles))
+            for name := range copiedFiles {
+              names = append(names, name)
+            }
+            sort.Strings(names)
+            var sumBuf strings.Builder
+            for _, name := range names {
+              digest, _ := sha256File(copiedFiles[name])
+              fmt.Fprintf(&sumBuf, "%s  %s\n", hex.EncodeToString(digest), name)
+            }
+            if err := os.WriteFile(filepath.Join(filesOut, "SHA256SUMS"), []byte(sumBuf.String()), 0o644); err != nil {
+              fail("write SHA256SUMS: %v", err)
+            }
+            fmt.Printf("Generated unified SHA256SUMS covering %d release files.\n", len(names))
+          }
+          GOEOF
+          go run /tmp/verify_release_bundle.go
+
+      - name: Create or update draft Release, upload all verified assets, and publish (Single Writer)
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PUBLIC_SHA: ${{ needs.prepare.outputs.public_sha }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
-          TAG="${{ needs.prepare.outputs.tag }}"
-          if [ "${{ needs.prepare.outputs.prerelease }}" = "true" ]; then
+          NOTES_FILE="staging/release-notes/notes.md"
+          if [ ! -s "$NOTES_FILE" ]; then
+            echo "ERROR: Missing release notes artifact." >&2
+            exit 1
+          fi
+
+          if IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "ERROR: Release $TAG is already published (isDraft=$IS_DRAFT); refusing to overwrite." >&2
+              exit 1
+            fi
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "openEggle $TAG" --notes-file "$NOTES_FILE"
+          else
+            EXTRA=""
+            if [ "$PRERELEASE" = "true" ]; then
+              EXTRA="--prerelease"
+            fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --target "$PUBLIC_SHA" --draft --title "openEggle $TAG" --notes-file "$NOTES_FILE" $EXTRA
+          fi
+
+          # 有序上传：先上传所有安装包/归档/delta/安装脚本/唯一 SHA256SUMS，最后上传 update-*.json 清单
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber upload-bundle/files/*
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber upload-bundle/manifests/update-*.json
+
+          # 最终发布前再次核实目标仍为 draft，再切换为正式发布
+          FINAL_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')"
+          if [ "$FINAL_DRAFT" != "true" ]; then
+            echo "ERROR: Release $TAG is not a draft before final publish (isDraft=$FINAL_DRAFT)." >&2
+            exit 1
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
           else
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

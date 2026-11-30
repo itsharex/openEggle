@@ -5,6 +5,46 @@ All notable changes to **openEggle** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-11-30
+
+<!-- lang:zh -->
+### 界面与工作台改进
+- **双主题画廊与拟物文件夹工作台**：重塑浅色瓷白与深色丝绒石墨双主题画廊，统一全局单一颜色/边框 Token 并清理冗余灰底、厚边框与分隔线；新增拟物立体文件夹主空间、拖起即现拟物收纳坞与立体折角文件卡片，优化卡片右上角操作与状态徽标防重叠。
+- **三栏属性检查器与全格式预览**：新增右侧属性检查器（含真实主色板提取与多选批量操作栏）、大库视口虚拟化、GeoJSON 矢量缩略图以及全格式源码应用内语法高亮预览。
+- **系统托盘驻留优化**：关闭主窗口时按偏好隐藏 macOS Dock 与 Windows/Linux 任务栏图标、仅保留状态栏驻留，并为 Windows 补齐彩色托盘图标。
+
+### 速取浮窗与核心交互修复
+- **速取浮窗窗口生命周期重构**：将速取浮窗改为每代创建全新隐藏窗口并在 `OnReadyToShow` 回调后显示，关闭或取消时销毁旧窗以减少首帧白边、缩放残帧与旧状态残留；同步补强浅/深背景玻璃材质与文字对比度、冷态双按取消、失焦防重入守卫与查询代号防乱序覆写。
+- **属性编辑、标签与核心交互修复**：右侧检查器改用每字段独立递增版本号裁决异步保存回执，防止退格恢复旧值或切换资产时被落后回执覆写；标签增删改走按资产有序串行队列，避免快速连删后已删标签复活；修复主列表切换筛选时过时刷新倒写选区、排序字段与方向持久化、音量取消静音误跳 50%、搜索框中文 IME 组合输入被快捷键打断，以及空间治理中已上锁资产被误计入可释放体积的问题。
+
+### 全链路数据安全、可靠性与发行加固
+- **数据安全门禁（D1–D4）与回收站一致性**：
+  - 有损轻图压缩与外部文件清理引入持久化留存摘要 `stored_digests.json` 校验，并按授权目录与实时 SHA-256 重验后再安全移入系统废纸篓。
+  - 永久删除、清空回收站与撤销入库引入跨进程文件锁、分批预写清理意图队列与开库自动续跑清理，单批次撤销按独立键隔离并同步驱逐缩略图、大图、片段缓存与速取状态；详情正文与元数据保存接入不可变版本文件与单事务 CAS 乐观锁原子更新。
+  - 对象存储卸载改为写边界条件原子认领与失败回滚，单飞下载与透明缓存命中强制校验实体摘要并引入跨进程读租约；常驻本地回迁增加文件版本核验，防止下载旧版途中并发保存新版时旧字节覆盖新文件。
+- **后台索引、目录防环与剪贴板隐私保护**：后台离线视觉索引改用可取消上下文与 `WaitGroup` 退出收敛（确保退出时先停索引再关库），满载溢出时按游标补扫并准确识别损坏图终态；多级文件夹移动改为单 SQL 递归防环校验；剪贴板采集在读取前执行两道敏感格式（如密码管理器机密标记）拦截。
+- **在线更新与双仓发行链路加固**：修复更新检测将「已有正式发布但缺失当前平台更新清单（404）」误判为「已是最新」的问题，完善 SemVer 预发布数值比较（如 `rc.10 > rc.2`）并修复检查/安装防重入竞态；公开同步脚本改为基于冻结 Git 提交的显式逐路径白名单导出，发布脚本与工作流补齐版本一致性、防覆写已发布 Release、禁用公开工作流 Go 缓存与 `vcs.modified=false` 产物校验。
+<!-- /lang:zh -->
+
+<!-- lang:en -->
+### UI & Workspace Updates
+- **Dual-Theme Gallery & Skeuomorphic Folder Workbench**: Refined light and dark gallery surfaces with a single source of truth for surface/border tokens, removed redundant gray fills and dividers, introduced the unified folder workspace with a drag-to-reveal folder dock and folded-corner file cards, and fixed card action/badge overlaps.
+- **Inspector Panel & Full-Format Preview**: Added the right-hand inspector with palette extraction and multi-selection batch actions, viewport virtualization for large libraries, offline GeoJSON vector thumbnails, and in-app syntax highlighting for source files.
+- **Tray Residency Polish**: Hiding the main window to the system tray now hides macOS Dock and Windows/Linux taskbar entries accordingly, with a color tray icon on Windows.
+
+### Quick Panel & Core Interaction Fixes
+- **Per-Generation Quick Panel Lifecycle**: Recreated the Quick Panel as a fresh hidden window per open and revealed it on `OnReadyToShow`, destroying previous instances on hide/cancel to reduce white-frame flashes and stale frames; improved light/dark glass contrast, double-toggle cancellation, blur reentrancy guards, and query-sequence staleness filtering.
+- **Inspector, Tags, Sorting & Governance Consistency**: Added per-field draft version acknowledgments in the inspector to prevent late save acks from overwriting newer edits; serialized per-asset tag mutations to stop deleted tags from reappearing; fixed stale list reloads overwriting active filters/selection, sort field & direction persistence, low-volume unmute jumps, IME composition shortcut conflicts, and locked assets being counted toward reclaimable space in Storage Governance.
+
+### Data Safety, Reliability & Release Pipeline Hardening
+- **Data Integrity (D1–D4) & Trash Cleanup**:
+  - Persisted stored entity digests (`stored_digests.json`) for compressed-image retention verification and enforced root-scope + live SHA-256 re-verification before moving external duplicates to the OS Trash.
+  - Added cross-process file locks and a write-ahead cleanup queue with batched Trash emptying and startup recovery, isolated per-batch ingest undo with full in-memory cache (`thumb`/`full`/`snippet`) and Quick Panel invalidation, and wired detail saving to immutable versioned files with single-transaction CAS optimistic locking.
+  - Guarded cloud offload with SQL write-boundary claims and rollback, enforced digest verification and cross-process read leases on transparent object caches, and protected local pinning against concurrent content updates so older bytes never overwrite newer revisions.
+- **Offline Indexer, Folder Cycle Guard & Clipboard Privacy**: Made the background vision indexer cancel cleanly and wait for exit before closing the library on quit, added bounded overflow cursor backfill and corrupt-image terminal handling, enforced single-SQL cycle detection on folder moves, and added two-stage sensitive clipboard format checks before reading payloads.
+- **Updater & Release Pipeline Hardening**: Distinguished missing platform update manifests (404 on an existing release) from repositories with no published releases, fixed numeric SemVer prerelease comparison (`rc.10 > rc.2`), prevented concurrent update check/install reentrancy races, and hardened public sync and release workflows with explicit frozen-commit path whitelists, non-draft release overwrite guards, disabled public workflow Go caches, and `vcs.modified=false` verification.
+<!-- /lang:en -->
+
 ## [0.2.0] - 2026-11-28
 
 <!-- lang:zh -->

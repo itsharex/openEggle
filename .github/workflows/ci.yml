@@ -1,5 +1,7 @@
 name: CI
 
+run-name: "CI (${{ inputs.ref || github.event.client_payload.ref || 'main' }})${{ inputs.dispatch_id != '' && format(' [{0}]', inputs.dispatch_id) || '' }}"
+
 on:
   workflow_dispatch:
     inputs:
@@ -7,6 +9,10 @@ on:
         description: "Private repository ref (branch, tag, or commit SHA)"
         required: false
         default: "main"
+      dispatch_id:
+        description: "Optional unique dispatch correlation ID"
+        required: false
+        default: ""
   repository_dispatch:
     types: [run-ci]
 
@@ -19,16 +25,58 @@ env:
   PRIVATE_REPO: "kittors/openEggle-private"
 
 jobs:
-  test-and-lint:
-    name: Test, Vet & Cross-Compile
+  resolve:
+    name: Resolve & Pin Immutable SHA
     if: github.repository == 'kittors/openEggle'
     runs-on: ubuntu-latest
+    outputs:
+      src_sha: ${{ steps.pin.outputs.src_sha }}
     steps:
-      - name: Checkout private source repository
+      - name: Validate dispatch parameters safely via env
+        id: validate
+        env:
+          INPUT_REF: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+          INPUT_DISPATCH_ID: ${{ inputs.dispatch_id || github.event.client_payload.dispatch_id || '' }}
+        run: |
+          if [[ ! "$INPUT_REF" =~ ^[0-9A-Za-z._/-]{1,128}$ ]] || [[ "$INPUT_REF" == -* ]] || [[ "$INPUT_REF" == *".."* ]]; then
+            echo "ERROR: Invalid ref parameter." >&2
+            exit 1
+          fi
+          if [ -n "$INPUT_DISPATCH_ID" ] && [[ ! "$INPUT_DISPATCH_ID" =~ ^[0-9A-Za-z._-]{1,80}$ ]]; then
+            echo "ERROR: Invalid dispatch_id parameter." >&2
+            exit 1
+          fi
+          echo "ref=$INPUT_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout private source repository at requested ref
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRIVATE_REPO }}
-          ref: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+          ref: ${{ steps.validate.outputs.ref }}
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Emit immutable 40-char commit SHA
+        id: pin
+        run: |
+          SHA="$(git rev-parse --verify HEAD^{commit})"
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Failed to resolve immutable 40-char commit SHA: $SHA" >&2
+            exit 1
+          fi
+          echo "src_sha=$SHA" >> "$GITHUB_OUTPUT"
+
+  test-and-lint:
+    name: Test, Vet & Cross-Compile
+    if: github.repository == 'kittors/openEggle'
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout private source repository (pinned SHA)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ needs.resolve.outputs.src_sha }}
           ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
           persist-credentials: false
 
@@ -36,7 +84,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - name: Run architecture and line-limit gate (<= 400 lines)
         run: ./scripts/check-arch.sh
@@ -64,13 +112,13 @@ jobs:
     name: macOS Bundle Smoke Build
     if: github.repository == 'kittors/openEggle'
     runs-on: macos-latest
-    needs: test-and-lint
+    needs: [resolve, test-and-lint]
     steps:
-      - name: Checkout private source repository
+      - name: Checkout private source repository (pinned SHA)
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRIVATE_REPO }}
-          ref: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+          ref: ${{ needs.resolve.outputs.src_sha }}
           ssh-key: ${{ secrets.PRIVATE_SOURCE_SSH_KEY }}
           persist-credentials: false
 
@@ -78,7 +126,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - name: Build macOS app bundle (skip DMG)
         run: go tool mygo build -platform darwin/arm64 -skip-dmg
