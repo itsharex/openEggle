@@ -5,6 +5,32 @@ All notable changes to **openEggle** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-11-30
+
+<!-- lang:zh -->
+### 十万级素材库滚动与画廊架构重构
+- **双向游标分页与有界页缓存**：面向十万级素材库重构列表加载链路，引入严格全序双向游标分页、有界驻留页缓存与流式紧凑几何元数据索引，大幅降低大库深滚与跳转时的内存占用和查询延迟。
+- **不可变几何快照与 O(log N) 视口虚拟化**：瀑布流与列表改用不可变几何快照驱动，基于每列二分查找提取当前可见项，配合固定画廊总高占位与宽度变更顶部锚定，滚动定位与缩放重排更稳定。
+- **不可变卡片视图模型与代码高亮缓存**：将卡片排版元数据、微缩表格及语法高亮结果预计算并缓存，结合零分配动效插值，显著降低高速滚动时的单帧重绘开销。
+- **视口优先级解码队列与每帧合批刷新**：缩略图与文本片段按「当前可见 > 预读 > 屏外」优先级调度并受像素字节预算约束，异步完成通知按单帧合批触发，屏外加载不再引起多余重绘。
+
+### 看图器与跨页多选可靠性加固
+- **看图器全库连续翻页**：大图看图器改由当前查询下的完整有序图片索引驱动，支持跨越整个素材库连续翻页、首尾跳转与胶片条邻域按需加载，不再受局部加载窗口截断。
+- **跨页多选与批量操作安全加固**：跨页全选、取消选择及批量导出、复制、删除统一基于冻结选区快照与数据库边界执行，避免页缓存淘汰造成批量漏项，并防止后台新增素材被误删或清空选择后误触发删除。
+<!-- /lang:zh -->
+
+<!-- lang:en -->
+### 100k+ Library Scrolling & Gallery Architecture Overhaul
+- **Bidirectional Cursor Pagination & Bounded Page Cache**: Reworked gallery data loading with strict total-order bidirectional cursor pagination, bounded LRU resident pages, and streaming compact geometry metadata to keep memory usage and deep-scroll latency low across 100k+ libraries.
+- **Immutable Geometry Snapshots & O(log N) Viewport Virtualization**: Driven by immutable layout snapshots with per-column binary search for visible-item extraction, fixed total canvas height, and top-anchor preservation on resize for jitter-free scrolling and relayout.
+- **Immutable Card View Models & Syntax Highlight Cache**: Precomputed card layout view models, compact table previews, and cached syntax highlighting alongside allocation-free motion interpolation to cut per-frame redraw overhead during fast scrolling.
+- **Viewport-Prioritized Decode Queue & Per-Frame Coalesced Invalidation**: Scheduled thumbnail and text snippet decoding with visible-first priority under a pixel-byte budget, coalescing async completions once per frame with zero redundant repaints for off-screen work.
+
+### Lightbox & Cross-Page Multi-Selection Hardening
+- **Full-Library Continuous Lightbox Navigation**: Powered the lightbox with the complete ordered image index for the active query, enabling continuous stepping, Home/End jumps, and bounded filmstrip neighborhood loading across the entire library.
+- **Cross-Page Multi-Selection & Batch Operation Safety**: Backed cross-page select-all, batch export, batch copy, and deletion with frozen selection snapshots and database boundaries so LRU page eviction never drops selected items and background inserts or empty selections can never be deleted by mistake.
+<!-- /lang:en -->
+
 ## [0.3.0] - 2026-11-30
 
 <!-- lang:zh -->
