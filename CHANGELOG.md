@@ -5,6 +5,32 @@ All notable changes to **openEggle** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-01
+
+<!-- lang:zh -->
+### 导航切换零抖动与同帧流畅过渡
+- **消除切页垂直抖动与泛白闪烁**：切换侧栏视图时不再出现主画布跳动或短暂泛白，页面内容保持稳定贴合。
+- **侧栏原地微缩淡入与同帧同步**：侧栏选中态改为原生原地微缩淡入高亮，与顶栏、主画布同帧联动，告别切换时的视觉错拍。
+- **异步计数防串读与检查器平滑折收**：快速连续切换分类或合集时不再出现条目计数串读，文件夹检查器展开与收起过程更为顺滑。
+
+### 顶部工具栏零横跳与 Satin 动效精修
+- **标题与搜索框固定锚点**：锁定顶栏标题区与搜索框水平基准位，任意视图间切换时搜索框保持零横向位移，标题与条目计数支持原地平滑过渡。
+- **右侧双槽纯淡入淡出与空间治理顶栏统一**：将右侧上下文操作与常驻工具解耦为独立槽位，仅以纯淡入淡出柔和切换，同时将空间治理视图纳入统一的顶栏视觉规范。
+- **品类筛选液态连续滑块**：顶部品类筛选栏接入 Satin 液态连续滑块，选中项切换连贯跟手。
+<!-- /lang:zh -->
+
+<!-- lang:en -->
+### Jitter-Free Navigation & Synchronized View Transitions
+- **Zero Canvas Bounce & White-Flash Elimination**: Switching views from the sidebar no longer causes vertical canvas jumps or brief white flashes, keeping every transition grounded and steady.
+- **In-Place Sidebar Fade Highlight & Same-Frame Sync**: Sidebar selection now uses a subtle in-place scale-and-fade highlight synchronized on the same frame as the toolbar and main canvas, removing visual lag between panes.
+- **Race-Free Async Counts & Smooth Inspector Collapse**: Rapidly switching categories or folders no longer mixes up item counts from previous views, and the folder inspector now collapses smoothly.
+
+### Stable Toolbar Anchors & Satin Motion Polish
+- **Locked Title & Search Anchors**: Anchored the toolbar title slot and search box so the search bar never shifts horizontally across views, while view titles and counts transition smoothly in place.
+- **Pure-Fade Right Action Slots & Unified Governance Toolbar**: Separated contextual actions from persistent tools into dedicated pure-fade slots and unified the storage governance view under the same toolbar layout.
+- **Liquid Continuous Category Filter Slider**: Upgraded the category filter bar with a Satin liquid continuous sliding indicator for fluid selection tracking.
+<!-- /lang:en -->
+
 ## [0.3.2] - 2026-12-01
 
 <!-- lang:zh -->
