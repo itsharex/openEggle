@@ -5,6 +5,30 @@ All notable changes to **openEggle** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-01
+
+<!-- lang:zh -->
+### 原生高刷滚动与触控板手感升级
+- **60Hz / 120Hz ProMotion 自适应帧率驱动**：接入系统原生显示刷新帧钟，交互与滚动期间自动匹配屏幕最高刷新率（支持 120Hz ProMotion 与外接显示器跨屏即时切换），画面静止 250ms 后自动回落省电。
+- **macOS 触控板全相位跟手过冲与临界阻尼回弹**：完整承接触控板按压、惯性滑行与中断接管相位，到达列表顶部或底部边界时呈现原生橡皮筋过冲与无振荡临界阻尼回弹；离散滚轮同步升级为基于真实帧间隔的平滑减速曲线。
+
+### GPU 零开销渐隐与画廊渲染优化
+- **纯 GPU 解析垂直边缘渐隐**：文本与卡片预览的边缘渐隐改由 Metal、Direct3D 11 与 OpenGL 着色器直接解析计算，消除滚动时每帧 CPU 遮罩光栅化与纹理上传开销，同时在浅色与深色主题下保持无白边过渡。
+- **卡片裁剪修复与代码卡单块合并渲染**：移除静止卡片上导致离屏裁剪失效的过渡状态传染，并将代码卡片多行文本合并为单块渲染，显著减少长画廊滚动时的绘制批次。
+- **VSync 原生合批刷新**：将异步图片解码与分页加载后的界面刷新接入系统下一帧垂直同步回调，告别固定周期定时器唤醒，画面帧节奏更稳、静态功耗更低。
+<!-- /lang:zh -->
+
+<!-- lang:en -->
+### Native High-Refresh Scrolling & Trackpad Feel
+- **60Hz / 120Hz ProMotion Adaptive Frame Pacing**: Driven by the native display refresh clock so scrolling and interactions automatically match the display's full refresh rate (including 120Hz ProMotion and seamless multi-monitor transitions), then step down to save power after 250ms of idle time.
+- **Full-Phase macOS Trackpad Rubber-Banding & Critically Damped Bounce**: Tracks every touch, momentum, and finger-catch phase for native elastic overscroll at list edges with smooth, oscillation-free critically damped spring return; discrete scroll wheels now use frame-delta-based smooth deceleration.
+
+### Zero-Overhead GPU Fade & Gallery Rendering Optimizations
+- **Analytic GPU Vertical Edge Fade**: Moved text and card preview edge fading directly into Metal, Direct3D 11, and OpenGL shaders, eliminating per-frame CPU clip-mask rasterization and texture uploads during scrolling while keeping light and dark edges crisp.
+- **Off-Screen Culling Fix & Single-Block Code Card Rendering**: Stopped idle card hover transitions from disabling off-screen culling across cards and merged code card syntax previews into a single text block to sharply reduce draw overhead on long galleries.
+- **Native VSync Coalesced Repaints**: Switched post-decode and pagination repaints from fixed-interval timers to native next-frame VSync callbacks for steadier frame pacing and lower idle power draw.
+<!-- /lang:en -->
+
 ## [0.3.1] - 2026-11-30
 
 <!-- lang:zh -->
